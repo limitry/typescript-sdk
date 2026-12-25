@@ -1,0 +1,29 @@
+{
+  "name": "@limitry/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./core": "./src/core.ts",
+    "./hono": "./src/adapters/hono.ts",
+    "./express": "./src/adapters/express.ts",
+    "./fastify": "./src/adapters/fastify.ts",
+    "./mcp": "./src/adapters/mcp.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.0",
+    "vitest": "^5.0.0"
+  },
+  "homepage": "https://limitry.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/limitry/typescript-sdk.git"
+  }
+}
