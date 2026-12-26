@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import approvalVectors from "../../test-vectors/approval-tokens.json" with { type: "json" };
-import canonicalVectors from "../../test-vectors/canonical-params.json" with { type: "json" };
-import paramsHashVectors from "../../test-vectors/params-hash.json" with { type: "json" };
-import policyEvalVectors from "../../test-vectors/policy-eval.json" with { type: "json" };
+import approvalVectors from "../test-vectors/approval-tokens.json" with { type: "json" };
+import canonicalVectors from "../test-vectors/canonical-params.json" with { type: "json" };
+import paramsHashVectors from "../test-vectors/params-hash.json" with { type: "json" };
+import policyEvalVectors from "../test-vectors/policy-eval.json" with { type: "json" };
 import {
   buildParamsHashPreimage,
   CanonicalizationError,

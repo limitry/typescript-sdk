@@ -1,0 +1,176 @@
+name: Publish npm Package
+
+# Two-job OIDC Trusted Publishing security split:
+# 1. `build` installs dependencies, tests, compiles dist/ + .d.ts, and packs the tarball
+#    with ZERO publish permissions.
+# 2. `publish` runs inside the tag-only `npm` environment with `id-token: write`,
+#    downloads ONLY the packed tarball, and runs `npm publish --provenance` (zero
+#    third-party install scripts execute with OIDC credentials; zero long-lived tokens).
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: publish-npm-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, Test & Pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      npm_tag: ${{ steps.meta.outputs.npm_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      package_name: ${{ steps.meta.outputs.package_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify package version and release channel
+        id: meta
+        run: |
+          pkg_name=$(node -p 'require("./package.json").name')
+          pkg_ver=$(node -p 'require("./package.json").version')
+          echo "package_name=$pkg_name" >> "$GITHUB_OUTPUT"
+          echo "version=$pkg_ver" >> "$GITHUB_OUTPUT"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag_ver="${GITHUB_REF#refs/tags/v}"
+            if [[ "$tag_ver" != "$pkg_ver" ]]; then
+              echo "::error::Tag version '$tag_ver' does not match package.json version '$pkg_ver'."
+              exit 1
+            fi
+          fi
+
+          if [[ "$pkg_ver" == *-* ]]; then
+            echo "npm_tag=next" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "npm_tag=latest" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build dist/ and declarations
+        run: npm run build
+
+      - name: Verify compiled outputs
+        run: |
+          if node -e 'process.exit(require("./package.json").bin ? 0 : 1)'; then
+            ver=$(node dist/index.js --version)
+            expected=$(node -p 'require("./package.json").version')
+            if [[ "$ver" != "$expected" ]]; then
+              echo "::error::CLI --version printed '$ver', expected '$expected'."
+              exit 1
+            fi
+            node dist/index.js --help >/dev/null
+          else
+            node --input-type=module -e '
+              import * as main from "./dist/index.js";
+              import * as core from "./dist/core.js";
+              import * as hono from "./dist/adapters/hono.js";
+              import * as express from "./dist/adapters/express.js";
+              import * as fastify from "./dist/adapters/fastify.js";
+              import * as mcp from "./dist/adapters/mcp.js";
+              if (!main.createLimitry || !core.evaluatePolicy || !hono.limitryGuard || !express.limitryGuard || !fastify.limitryGuard || !mcp.wrapMcpTool || !mcp.createMcpGuard) {
+                throw new Error("Missing expected compiled SDK export");
+              }
+              console.log("Verified all 6 compiled SDK entrypoints.");
+            '
+          fi
+
+      - name: Pack tarball
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          npm pack --pack-destination "$RUNNER_TEMP/package"
+          tar -tzf "$RUNNER_TEMP"/package/*.tgz
+
+      - name: Upload packed tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/package/*.tgz
+          retention-days: 5
+
+  publish:
+    name: Publish to npm (OIDC Provenance)
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1)
+        run: |
+          npm --version
+          node -e '
+            const [maj, min, pat] = require("node:child_process")
+              .execSync("npm --version", { encoding: "utf8" })
+              .trim()
+              .split(".")
+              .map(Number);
+            if (maj < 11 || (maj === 11 && min < 5) || (maj === 11 && min === 5 && pat < 1)) {
+              throw new Error(`npm >= 11.5.1 required for OIDC trusted publishing, got ${maj}.${min}.${pat}`);
+            }
+          '
+
+      - name: Download packed tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/package
+
+      - name: Publish to npm with OIDC provenance
+        env:
+          NPM_TAG: ${{ needs.build.outputs.npm_tag }}
+        run: |
+          package=$(ls "$RUNNER_TEMP"/package/*.tgz)
+          npm publish "$package" --access public --provenance --tag "$NPM_TAG"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          PKG_NAME: ${{ needs.build.outputs.package_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          NPM_TAG: ${{ needs.build.outputs.npm_tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; skipping creation."
+            exit 0
+          fi
+          args=(release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes)
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          else
+            args+=(--latest)
+          fi
+          args+=(--notes "Published \`${PKG_NAME}@${VERSION}\` to npm (\`--tag ${NPM_TAG}\`) with OIDC provenance.")
+          gh "${args[@]}"
